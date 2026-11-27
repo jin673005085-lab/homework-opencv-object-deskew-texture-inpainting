@@ -1,0 +1,12 @@
+/build*/
+/app-build/
+/opencv-build/
+/opencv-install/
+/.vs/
+*.exe
+*.dll
+*.pdb
+*.jpg
+*.jpeg
+*.png
+*.bmp
