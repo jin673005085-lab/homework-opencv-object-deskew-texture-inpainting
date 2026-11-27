@@ -96,18 +96,20 @@ static Quad detectQuad(const cv::Mat& image) {
     Quad best;
 
     // shortcut: a central quadrilateral with visible edges, use explicit corners for ambiguous scenes.
-    for (int threshold : {25, 55, 0}) {
+    struct DetectionPass { int threshold; bool useHull; };
+    const DetectionPass passes[] = {{25, false}, {55, false}, {0, false}, {25, true}};
+    for (const auto [threshold, useHull] : passes) {
         const bool whiteFallback = threshold == 0;
+        if ((whiteFallback || useHull) && !best.empty()) break;
         cv::Mat foreground;
         std::vector<std::vector<cv::Point>> contours;
         if (whiteFallback) {
-            if (!best.empty()) break;
             const auto inner = insideBlackFrame(preview);
             cv::inRange(preview(inner), cv::Scalar::all(235), cv::Scalar::all(255), foreground);
             const int lastRow = foreground.rows - 1;
             const int lastCol = foreground.cols - 1;
             if (!foreground.at<unsigned char>(0, 0) || !foreground.at<unsigned char>(lastRow, 0) ||
-                !foreground.at<unsigned char>(0, lastCol) || !foreground.at<unsigned char>(lastRow, lastCol)) break;
+                !foreground.at<unsigned char>(0, lastCol) || !foreground.at<unsigned char>(lastRow, lastCol)) continue;
             cv::bitwise_not(foreground, foreground);
             cv::findContours(foreground, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE, inner.tl());
         } else {
@@ -122,10 +124,15 @@ static Quad detectQuad(const cv::Mat& image) {
             if (!whiteFallback && (bounds.x <= 1 || bounds.y <= 1 || bounds.br().x >= preview.cols - 1 ||
                 bounds.br().y >= preview.rows - 1)) continue;
 
-            std::vector<cv::Point> polygon;
-            cv::approxPolyDP(contour, polygon, 0.02 * cv::arcLength(contour, true), true);
+            std::vector<cv::Point> hull, polygon;
+            if (useHull) cv::convexHull(contour, hull);
+            const auto& outline = useHull ? hull : contour;
+            const double outlineArea = useHull ? cv::contourArea(hull) : area;
+            // The cover artwork can lead a contour inward, so try its convex envelope as a fallback.
+            if (useHull && (outlineArea > 0.90 * canvasArea || area < 0.60 * outlineArea)) continue;
+            cv::approxPolyDP(outline, polygon, 0.02 * cv::arcLength(outline, true), true);
             if (polygon.size() != 4 || !cv::isContourConvex(polygon) ||
-                std::abs(cv::contourArea(polygon) - area) > 0.12 * area) continue;
+                std::abs(cv::contourArea(polygon) - outlineArea) > 0.12 * outlineArea) continue;
             if (cv::contourArea(polygon, true) < 0) std::reverse(polygon.begin(), polygon.end());
 
             const Quad quad(polygon.begin(), polygon.end());
@@ -600,6 +607,17 @@ static void selfTest() {
     if (cv::norm(fixed.row(1), framed.row(1), cv::NORM_INF) != 0 ||
         fixed.at<cv::Vec3b>(3, 34) != cv::Vec3b(255, 255, 255))
         throw std::runtime_error("Self-test: the black frame affected white background repair.");
+
+    cv::Mat notched(360, 420, CV_8UC3, cv::Scalar(160, 182, 195));
+    const std::vector<cv::Point> notchedOutline{{94, 118}, {297, 72}, {313, 156}, {238, 182},
+                                                {319, 194}, {332, 261}, {132, 302}};
+    cv::fillPoly(notched, std::vector<std::vector<cv::Point>>{notchedOutline}, cv::Scalar(146, 85, 35));
+    const Quad outerCorners{{94, 118}, {297, 72}, {332, 261}, {132, 302}};
+    const auto recovered = detectQuad(notched);
+    for (int i = 0; i < 4; ++i) {
+        if (length(recovered[i] - outerCorners[i]) > 4)
+            throw std::runtime_error("Self-test: convex hull did not recover the outer corners.");
+    }
 
     bool rejected = false;
     try { detectQuad(cv::Mat(180, 220, CV_8UC3, cv::Scalar::all(255))); }
