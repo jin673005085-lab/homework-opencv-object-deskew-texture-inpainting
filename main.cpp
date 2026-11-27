@@ -89,18 +89,27 @@ static Quad detectQuad(const cv::Mat& image) {
     cv::Mat blurred;
     cv::GaussianBlur(preview, blurred, {5, 5}, 1);
     const auto kernel = cv::getStructuringElement(cv::MORPH_RECT, {3, 3});
-    const double canvasArea = preview.total();
-    const cv::Point2f middle((preview.cols - 1) * 0.5f, (preview.rows - 1) * 0.5f);
-    const double halfDiagonal = std::max(1.0, length(middle));
     double bestScore = 0;
     Quad best;
 
     // shortcut: a central quadrilateral with visible edges, use explicit corners for ambiguous scenes.
-    struct DetectionPass { int threshold; bool useHull; };
-    const DetectionPass passes[] = {{25, false}, {55, false}, {0, false}, {25, true}};
-    for (const auto [threshold, useHull] : passes) {
+    struct DetectionPass { int threshold; bool useHull; bool useMedian = false; };
+    const DetectionPass passes[] = {{25, false}, {55, false}, {0, false}, {25, true}, {20, true, true}};
+    for (const auto [threshold, useHull, useMedian] : passes) {
         const bool whiteFallback = threshold == 0;
         if ((whiteFallback || useHull) && !best.empty()) break;
+        cv::Mat filtered;
+        if (useMedian) {
+            const double coarseScale = std::min(1.0, 900.0 / std::max(image.cols, image.rows));
+            cv::resize(image, filtered, {std::max(1, cvRound(image.cols * coarseScale)),
+                                         std::max(1, cvRound(image.rows * coarseScale))}, 0, 0, cv::INTER_AREA);
+            // Suppress narrow pen strokes and background markings while keeping page edges.
+            cv::medianBlur(filtered, filtered, 5);
+        }
+        const auto& frame = useMedian ? filtered : preview;
+        const double canvasArea = frame.total();
+        const cv::Point2f middle((frame.cols - 1) * 0.5f, (frame.rows - 1) * 0.5f);
+        const double halfDiagonal = std::max(1.0, length(middle));
         cv::Mat foreground;
         std::vector<std::vector<cv::Point>> contours;
         if (whiteFallback) {
@@ -113,7 +122,7 @@ static Quad detectQuad(const cv::Mat& image) {
             cv::bitwise_not(foreground, foreground);
             cv::findContours(foreground, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE, inner.tl());
         } else {
-            cv::Canny(blurred, foreground, threshold, threshold * 3, 3, true);
+            cv::Canny(useMedian ? filtered : blurred, foreground, threshold, threshold * 3, 3, true);
             cv::morphologyEx(foreground, foreground, cv::MORPH_CLOSE, kernel);
             cv::findContours(foreground, contours, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
         }
@@ -121,8 +130,8 @@ static Quad detectQuad(const cv::Mat& image) {
             const double area = cv::contourArea(contour);
             if (area < 0.035 * canvasArea || area > 0.90 * canvasArea) continue;
             const auto bounds = cv::boundingRect(contour);
-            if (!whiteFallback && (bounds.x <= 1 || bounds.y <= 1 || bounds.br().x >= preview.cols - 1 ||
-                bounds.br().y >= preview.rows - 1)) continue;
+            if (!whiteFallback && (bounds.x <= 1 || bounds.y <= 1 || bounds.br().x >= frame.cols - 1 ||
+                bounds.br().y >= frame.rows - 1)) continue;
 
             std::vector<cv::Point> hull, polygon;
             if (useHull) cv::convexHull(contour, hull);
@@ -157,8 +166,8 @@ static Quad detectQuad(const cv::Mat& image) {
             if (score <= bestScore) continue;
             bestScore = score;
             best.clear();
-            const float scaleX = static_cast<float>(image.cols) / preview.cols;
-            const float scaleY = static_cast<float>(image.rows) / preview.rows;
+            const float scaleX = static_cast<float>(image.cols) / frame.cols;
+            const float scaleY = static_cast<float>(image.rows) / frame.rows;
             for (int i = 0; i < 4; ++i) {
                 const auto p = quad[(first + i) % 4];
                 best.emplace_back((p.x + 0.5f) * scaleX - 0.5f, (p.y + 0.5f) * scaleY - 0.5f);
@@ -619,11 +628,26 @@ static void selfTest() {
             throw std::runtime_error("Self-test: convex hull did not recover the outer corners.");
     }
 
+    cv::Mat patterned(410, 370, CV_8UC3, cv::Scalar(155, 160, 168));
+    const std::vector<cv::Point> page{{112, 64}, {321, 109}, {262, 354}, {48, 300}};
+    cv::fillConvexPoly(patterned, page, cv::Scalar(179, 184, 192));
+    for (int y = 27; y < 400; y += 12)
+        cv::line(patterned, {0, y}, {369, y + 35}, cv::Scalar(108, 87, 188));
+    cv::putText(patterned, "Handwritten page", {133, 147}, cv::FONT_HERSHEY_SCRIPT_SIMPLEX,
+                0.54, cv::Scalar(60, 47, 39));
+    cv::putText(patterned, "Example ink", {100, 198}, cv::FONT_HERSHEY_SCRIPT_SIMPLEX,
+                0.65, cv::Scalar(60, 47, 39));
+    const auto pageCorners = detectQuad(patterned);
+    for (int i = 0; i < 4; ++i) {
+        if (length(pageCorners[i] - cv::Point2f(page[i])) > 4)
+            throw std::runtime_error("Self-test: thin markings obscured a page corner.");
+    }
+
     bool rejected = false;
     try { detectQuad(cv::Mat(180, 220, CV_8UC3, cv::Scalar::all(255))); }
     catch (const std::runtime_error&) { rejected = true; }
     if (!rejected) throw std::runtime_error("Self-test: a blank image was mistaken for a target.");
-    std::cout << "Synthetic white, wood-grain, shadow, perspective, black-frame, and blank-image checks passed.\n";
+    std::cout << "Synthetic white, wood-grain, shadow, perspective, black-frame, patterned-page, and blank-image checks passed.\n";
 }
 
 #ifdef _WIN32
